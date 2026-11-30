@@ -10,10 +10,10 @@ Time-series observables (density, speed, traveltime, n_observations,
 queue_length) are stored as 2-D numpy float32 arrays shaped
 (n_timesteps, n_edges) instead of nested Python lists of dicts/floats.
 
-`edge_colors_for_timestep()` builds just the ~n_edges QColors needed for
-the frame currently on screen, in O(n_edges) using vectorised numpy math.
-That list is thrown away (garbage collected) the moment the next frame is
-shown, so peak colour memory is O(edges), not O(edges * timesteps).
+`edge_ramp_positions()` computes, for the frame currently on screen only,
+where each edge sits on the colour scale, in O(n_edges) vectorised numpy;
+the map turns those positions into colours through a lookup table. Peak
+colour memory is O(edges), not O(edges * timesteps).
 """
 
 from __future__ import annotations
@@ -43,8 +43,12 @@ DEFAULT_OBSERVABLE: str = "density_norm"
 # Occupancy at which the normalised-density scale reaches red. Yellow is the
 # midpoint of the ramp, so it lands at half this value (0.15), and anything
 # above stays red all the way to 1. Real traffic sits far below jam density,
-# so a scale that only saturates at 1.0 leaves the map uniformly blue.
+# so a scale that only saturates at 1.0 leaves the map uniformly grey.
 DENSITY_NORM_SATURATION: float = 0.3
+
+# Bottom of the colour scale: a neutral grey, so quiet roads read as a plain
+# road map and only loaded ones carry colour.
+RAMP_LOW: tuple[int, int, int] = (160, 160, 160)
 
 # Mean vehicle length is not written to the database, but it is recoverable
 # from it (see estimate_mean_vehicle_length). This is only the fallback for a
@@ -183,19 +187,25 @@ def jam_density_vpk(edges: list[dict[str, Any]], vehicle_length_m: float) -> np.
 
 def ramp_color(t: float) -> tuple[int, int, int]:
     """
-    The colour scale, as (r, g, b), for *t* in [0, 1]: blue → yellow → red.
+    The colour scale, as (r, g, b), for *t* in [0, 1]: grey → yellow → red.
 
-    Blue rather than green at the low end so the scale stays readable with
-    red-green colour vision deficiency: blue↔yellow↔red varies in both hue and
-    lightness, which green→yellow→red does not.
+    Grey rather than green at the low end, so quiet roads stay out of the way
+    and the scale stays readable with red-green colour vision deficiency:
+    grey↔yellow↔red varies in saturation and lightness, not only in the hue
+    that deficiency confuses.
 
-    Single source of truth for the scale - the legend and the vectorised
-    edge colouring below both go through it (or mirror it exactly).
+    Single source of truth for the scale - the legend, the map's colour lookup
+    table and the video overlay all go through it.
     """
     t = max(0.0, min(1.0, t))
     if t <= 0.5:
-        s = t * 2  # 0 → 1 over the first half:  blue → yellow
-        return int(s * 255), int(s * 255), int((1.0 - s) * 255)
+        s = t * 2  # 0 → 1 over the first half:  grey → yellow
+        r0, g0, b0 = RAMP_LOW
+        return (
+            int(r0 + s * (255 - r0)),
+            int(g0 + s * (255 - g0)),
+            int(b0 * (1.0 - s)),
+        )
     s = (t - 0.5) * 2  # 0 → 1 over the second half: yellow → red
     return 255, int((1.0 - s) * 255), 0
 
@@ -204,12 +214,12 @@ def value_to_qcolor(
     value: float, dmin: float, dmax: float, reversed_: bool = False, alpha: int = 176
 ) -> QColor:
     """
-    Map *value* in [dmin, dmax] to a QColor on the blue→yellow→red scale.
-    Pass reversed_=True for red→yellow→blue (used for speed).
+    Map *value* in [dmin, dmax] to a QColor on the grey→yellow→red scale.
+    Pass reversed_=True for red→yellow→grey (used for speed).
     alpha=176 ≈ 0.69 x 255, matching the JS rgba(…, 0.69).
 
     Kept for single-value use (e.g. tooltips); bulk colouring should use
-    edge_colors_for_timestep() instead, which is vectorised.
+    edge_ramp_positions() instead, which is vectorised.
     """
     rng = dmax - dmin
     t = 0.0 if rng == 0 else (value - dmin) / rng
@@ -219,46 +229,6 @@ def value_to_qcolor(
 
     r, g, b = ramp_color(t)
     return QColor(r, g, b, alpha)
-
-
-def _row_to_colors(
-    values: np.ndarray,
-    dmin: float,
-    dmax: float,
-    reversed_: bool = False,
-    alpha: int = 176,
-) -> list[QColor]:
-    """Vectorised version of value_to_qcolor for a whole 1-D array of values."""
-    rng = dmax - dmin
-    if rng == 0:
-        t = np.zeros_like(values, dtype=np.float32)
-    else:
-        t = (values.astype(np.float32) - dmin) / rng
-    t = np.clip(t, 0.0, 1.0)
-    if reversed_:
-        t = 1.0 - t
-
-    # Vectorised mirror of ramp_color(): blue → yellow → red.
-    r = np.empty_like(t)
-    g = np.empty_like(t)
-    b = np.empty_like(t)
-    lo = t <= 0.5
-    hi = ~lo
-
-    s1 = t[lo] * 2
-    r[lo] = s1 * 255
-    g[lo] = s1 * 255
-    b[lo] = (1.0 - s1) * 255
-
-    s2 = (t[hi] - 0.5) * 2
-    r[hi] = 255
-    g[hi] = (1.0 - s2) * 255
-    b[hi] = 0
-
-    r_list = r.astype(np.uint8).tolist()
-    g_list = g.astype(np.uint8).tolist()
-    b_list = b.astype(np.uint8).tolist()
-    return [QColor(ri, gi, bi, alpha) for ri, gi, bi in zip(r_list, g_list, b_list)]
 
 
 def observable_row(
@@ -289,27 +259,122 @@ def observable_row(
     return np.clip(out, 0.0, 1.0)
 
 
-def edge_colors_for_timestep(
+def edge_ramp_positions(
     key: str,
     idx: int,
     values: dict[str, np.ndarray],
     domains: dict[str, tuple[float, float]],
-    alpha: int = 176,
     jam: np.ndarray | None = None,
-) -> list[QColor]:
+) -> np.ndarray:
     """
-    Build the QColor list for ONE timestep of ONE observable, on demand.
-    Call this from the UI whenever the slider moves / the observable
-    changes - it's cheap (O(n_edges)) and replaces precompute_all_colors().
+    Where each edge sits on the colour scale, in [0, 1], for ONE timestep of
+    ONE observable: the value placed in its domain, reversed for observables
+    whose scale runs the other way (speed). ramp_color(t) is the colour.
 
     Pass *jam* (from jam_density_vpk) to enable the "density_norm" observable.
     """
     row = observable_row(key, idx, values, jam)
     if row.size == 0:
-        return []
+        return np.zeros(0, dtype=np.float32)
     dmin, dmax = domains.get(key, (0.0, 1.0))
-    rev = EDGE_OBSERVABLE_CONFIG.get(key, {}).get("reverseColorScale", False)
-    return _row_to_colors(row, dmin, dmax, rev, alpha)
+    rng = dmax - dmin
+    if rng == 0:
+        t = np.zeros_like(row, dtype=np.float32)
+    else:
+        t = (row.astype(np.float32) - dmin) / rng
+    t = np.clip(t, 0.0, 1.0)
+    if EDGE_OBSERVABLE_CONFIG.get(key, {}).get("reverseColorScale", False):
+        t = 1.0 - t
+    return t
+
+
+# ── Road classes ──────────────────────────────────────────────────────────────
+
+# OSM highway values, by how important a road is on a map: 0 = motorway/trunk,
+# 1 = main road, 2 = local road, 3 = minor street. DSF reads this as the edge
+# "type" on import, but does not write it to the database (yet).
+_OSM_ROAD_CLASS: dict[str, int] = {
+    "motorway": 0,
+    "motorway_link": 0,
+    "trunk": 0,
+    "trunk_link": 0,
+    "primary": 1,
+    "primary_link": 1,
+    "secondary": 1,
+    "secondary_link": 1,
+    "tertiary": 2,
+    "tertiary_link": 2,
+    "unclassified": 2,
+    "residential": 3,
+    "living_street": 3,
+    "service": 3,
+    "road": 3,
+}
+
+
+def road_classes(edges: list[dict[str, Any]]) -> np.ndarray:
+    """
+    Importance class per edge (int8, 0 = motorway/trunk … 3 = minor street),
+    used by the map to show only the main roads when zoomed out.
+
+    Taken from the edge's OSM "type" when the database has one (a list such as
+    "primary,secondary" counts as its most important entry), otherwise inferred
+    from the speed limit and lanes:
+
+        >= 80 km/h                -> 0
+        >= 60 km/h or >= 2 lanes  -> 1
+        >= 40 km/h                -> 2
+        otherwise                 -> 3
+
+    A street's speed limit and lane count change along it, so inferred
+    classes are then evened out per street: every edge of a named street gets
+    the most important class found along it. Without this, main roads show up
+    zoomed out as scattered fragments.
+
+    The inference cannot tell a 50 km/h avenue from a 50 km/h side street;
+    adding the type column to the database makes the classes exact.
+    """
+    out = np.empty(len(edges), dtype=np.int8)
+    inferred = np.zeros(len(edges), dtype=bool)
+    for i, e in enumerate(edges):
+        known = [
+            _OSM_ROAD_CLASS[part.strip()]
+            for part in str(e.get("type") or "").split(",")
+            if part.strip() in _OSM_ROAD_CLASS
+        ]
+        if known:
+            out[i] = min(known)
+            continue
+        inferred[i] = True
+        # maxspeed is stored in m/s; rounding to km/h stops 22.22 m/s
+        # (80 km/h) from landing at 79.99 and dropping a class.
+        kmh = round(float(e.get("maxspeed") or 0.0) * 3.6)
+        lanes = int(e.get("nlanes") or 1)
+        if kmh >= 80:
+            out[i] = 0
+        elif kmh >= 60 or lanes >= 2:
+            out[i] = 1
+        elif kmh >= 40:
+            out[i] = 2
+        else:
+            out[i] = 3
+
+    best: dict[str, int] = {}
+    keys: list[str | None] = []
+    for i, e in enumerate(edges):
+        name = str(e.get("name") or "").strip().lower()
+        key = name if inferred[i] and name not in _PLACEHOLDER_NAMES else None
+        keys.append(key)
+        if key is not None:
+            best[key] = min(best.get(key, 3), int(out[i]))
+    for i, key in enumerate(keys):
+        if key is not None:
+            out[i] = best[key]
+    return out
+
+
+# Names DSF and OSM exports give streets without one: not a street to group by.
+_PLACEHOLDER_NAMES = frozenset({"", "no_name", "unknown", "n/a", "none"})
 
 
 # ── Geometry parsing ──────────────────────────────────────────────────────────
@@ -366,13 +431,17 @@ def load_edges(
     """
     The streets of one network. A schema-v2 file stores any number of networks,
     told apart by network_id; a v1 file stores one, and *network_id* is ignored.
+
+    The OSM road "type" is read too when the table has that column (see
+    road_classes); DSF does not write it today.
     """
     where, params = "", ()
     if _is_multi_network(conn):
         where, params = " WHERE network_id IS ?", (network_id,)
+    road_type = ", type" if "type" in _columns(conn, "edges") else ""
     cur = conn.execute(
-        "SELECT id, source, target, length, maxspeed, name, nlanes, geometry, coilcode "
-        f"FROM edges{where}",
+        "SELECT id, source, target, length, maxspeed, name, nlanes, geometry, coilcode"
+        f"{road_type} FROM edges{where}",
         params,
     )
     cols = [d[0] for d in cur.description]

@@ -58,7 +58,7 @@ from .database import (
     DEFAULT_OBSERVABLE,
     DENSITY_NORM_SATURATION,
     EDGE_OBSERVABLE_CONFIG,
-    edge_colors_for_timestep,
+    edge_ramp_positions,
     get_simulations,
     load_edges,
     observable_row,
@@ -115,7 +115,7 @@ def _nearest_time_index(old_datetimes: list, old_idx: int, new_datetimes: list) 
 
 
 class LegendWidget(QWidget):
-    """Draws a blue→yellow→red gradient bar with domain labels."""
+    """Draws a grey→yellow→red gradient bar with domain labels."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -605,6 +605,17 @@ class MainWindow(QMainWindow):
         self._tile_combo.addItems(["Inverted (dark)", "Grayscale", "Normal"])
         self._tile_combo.currentIndexChanged.connect(self._on_tile_filter_changed)
         tb.addWidget(self._tile_combo)
+
+        # Zoomed out, the map shows only the main roads, like a street map;
+        # this draws every road at every zoom instead.
+        act_all_roads = QAction("All roads", self)
+        act_all_roads.setCheckable(True)
+        act_all_roads.setToolTip(
+            "Draw every road at every zoom (slower), instead of adding minor "
+            "roads only as you zoom in"
+        )
+        act_all_roads.toggled.connect(self._on_all_roads_toggled)
+        tb.addAction(act_all_roads)
         tb.addSeparator()
 
         # Observable selector
@@ -1327,21 +1338,20 @@ class MainWindow(QMainWindow):
         self._current_idx = idx
 
         key = self._selected_obs
-        colors = (
-            edge_colors_for_timestep(
+        ramp_t = (
+            edge_ramp_positions(
                 key, idx, self._values, self._obs_domains, jam=self._jam
             )
             if self._values
             else []
         )
         occupancy = (
-            observable_row("density_norm", idx, self._values, self._jam).tolist()
+            observable_row("density_norm", idx, self._values, self._jam)
             if self._values
             else []
         )
 
-        self._map.set_edge_colors(colors)
-        self._map.set_edge_occupancy(occupancy)
+        self._map.set_edge_values(ramp_t, occupancy)
 
         # Update time label
         dt = self._datetimes[idx]
@@ -1464,6 +1474,10 @@ class MainWindow(QMainWindow):
     def _on_tile_filter_changed(self, index: int):
         modes = ["invert", "gray", "normal"]
         self._map.set_tile_filter(modes[index])
+
+    @Slot(bool)
+    def _on_all_roads_toggled(self, show: bool):
+        self._map.set_show_all_roads(show)
 
     @Slot(int)
     def _on_obs_changed(self, _index: int):
