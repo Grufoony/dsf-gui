@@ -10,10 +10,10 @@ Time-series observables (density, speed, traveltime, n_observations,
 queue_length) are stored as 2-D numpy float32 arrays shaped
 (n_timesteps, n_edges) instead of nested Python lists of dicts/floats.
 
-`edge_colors_for_timestep()` builds just the ~n_edges QColors needed for
-the frame currently on screen, in O(n_edges) using vectorised numpy math.
-That list is thrown away (garbage collected) the moment the next frame is
-shown, so peak colour memory is O(edges), not O(edges * timesteps).
+`edge_ramp_positions()` computes, for the frame currently on screen only,
+where each edge sits on the colour scale, in O(n_edges) vectorised numpy;
+the map turns those positions into colours through a lookup table. Peak
+colour memory is O(edges), not O(edges * timesteps).
 """
 
 from __future__ import annotations
@@ -43,8 +43,12 @@ DEFAULT_OBSERVABLE: str = "density_norm"
 # Occupancy at which the normalised-density scale reaches red. Yellow is the
 # midpoint of the ramp, so it lands at half this value (0.15), and anything
 # above stays red all the way to 1. Real traffic sits far below jam density,
-# so a scale that only saturates at 1.0 leaves the map uniformly blue.
+# so a scale that only saturates at 1.0 leaves the map uniformly grey.
 DENSITY_NORM_SATURATION: float = 0.3
+
+# Bottom of the colour scale: a neutral grey, so quiet roads read as a plain
+# road map and only loaded ones carry colour.
+RAMP_LOW: tuple[int, int, int] = (160, 160, 160)
 
 # Mean vehicle length is not written to the database, but it is recoverable
 # from it (see estimate_mean_vehicle_length). This is only the fallback for a
@@ -86,7 +90,9 @@ def implied_agents(density_vpk: np.ndarray, edges: list[dict[str, Any]]) -> np.n
 
 
 def estimate_mean_vehicle_length(
-    conn: sqlite3.Connection, edges: list[dict[str, Any]]
+    conn: sqlite3.Connection,
+    edges: list[dict[str, Any]],
+    network_id: int | None = None,
 ) -> tuple[float, int]:
     """
     Recover the mean vehicle length the simulation ran with, from the data.
@@ -102,10 +108,11 @@ def estimate_mean_vehicle_length(
     tightest of those bounds is the estimate — edges that actually filled up
     drive it, and the more of them there are the closer it is pinned.
 
-    The peak is taken over *every* simulation in the file, not just the one
-    being displayed: the length is a property of the network, one quiet run
+    The peak is taken over *every* simulation on the same network, not just the
+    one being displayed: the length is a property of the network, one quiet run
     would leave it barely constrained, and a bound from any run is valid for
-    all of them.
+    all of them. In a schema-v2 file (one that stores several networks) runs on
+    other networks are left out; in a v1 file every run shares the one network.
 
     Returns (length_m, n_witnesses), where the witnesses are the edges whose
     bound lands within 1% of the estimate; one lone witness means a single busy
@@ -114,8 +121,16 @@ def estimate_mean_vehicle_length(
     """
     id_to_idx = {e["id"]: i for i, e in enumerate(edges)}
     peak = np.zeros(len(edges), dtype=np.float64)
+    where, params = "", ()
+    if _is_multi_network(conn):
+        where = (
+            "WHERE simulation_id IN "
+            "(SELECT id FROM simulation_info WHERE network_id IS ?) "
+        )
+        params = (network_id,)
     for street_id, max_density in conn.execute(
-        "SELECT street_id, MAX(density_vpk) FROM road_data GROUP BY street_id"
+        f"SELECT street_id, MAX(density_vpk) FROM road_data {where}GROUP BY street_id",
+        params,
     ):
         i = id_to_idx.get(street_id)
         if i is not None and max_density is not None:
@@ -172,19 +187,25 @@ def jam_density_vpk(edges: list[dict[str, Any]], vehicle_length_m: float) -> np.
 
 def ramp_color(t: float) -> tuple[int, int, int]:
     """
-    The colour scale, as (r, g, b), for *t* in [0, 1]: blue → yellow → red.
+    The colour scale, as (r, g, b), for *t* in [0, 1]: grey → yellow → red.
 
-    Blue rather than green at the low end so the scale stays readable with
-    red-green colour vision deficiency: blue↔yellow↔red varies in both hue and
-    lightness, which green→yellow→red does not.
+    Grey rather than green at the low end, so quiet roads stay out of the way
+    and the scale stays readable with red-green colour vision deficiency:
+    grey↔yellow↔red varies in saturation and lightness, not only in the hue
+    that deficiency confuses.
 
-    Single source of truth for the scale - the legend and the vectorised
-    edge colouring below both go through it (or mirror it exactly).
+    Single source of truth for the scale - the legend, the map's colour lookup
+    table and the video overlay all go through it.
     """
     t = max(0.0, min(1.0, t))
     if t <= 0.5:
-        s = t * 2  # 0 → 1 over the first half:  blue → yellow
-        return int(s * 255), int(s * 255), int((1.0 - s) * 255)
+        s = t * 2  # 0 → 1 over the first half:  grey → yellow
+        r0, g0, b0 = RAMP_LOW
+        return (
+            int(r0 + s * (255 - r0)),
+            int(g0 + s * (255 - g0)),
+            int(b0 * (1.0 - s)),
+        )
     s = (t - 0.5) * 2  # 0 → 1 over the second half: yellow → red
     return 255, int((1.0 - s) * 255), 0
 
@@ -193,12 +214,12 @@ def value_to_qcolor(
     value: float, dmin: float, dmax: float, reversed_: bool = False, alpha: int = 176
 ) -> QColor:
     """
-    Map *value* in [dmin, dmax] to a QColor on the blue→yellow→red scale.
-    Pass reversed_=True for red→yellow→blue (used for speed).
+    Map *value* in [dmin, dmax] to a QColor on the grey→yellow→red scale.
+    Pass reversed_=True for red→yellow→grey (used for speed).
     alpha=176 ≈ 0.69 x 255, matching the JS rgba(…, 0.69).
 
     Kept for single-value use (e.g. tooltips); bulk colouring should use
-    edge_colors_for_timestep() instead, which is vectorised.
+    edge_ramp_positions() instead, which is vectorised.
     """
     rng = dmax - dmin
     t = 0.0 if rng == 0 else (value - dmin) / rng
@@ -208,46 +229,6 @@ def value_to_qcolor(
 
     r, g, b = ramp_color(t)
     return QColor(r, g, b, alpha)
-
-
-def _row_to_colors(
-    values: np.ndarray,
-    dmin: float,
-    dmax: float,
-    reversed_: bool = False,
-    alpha: int = 176,
-) -> list[QColor]:
-    """Vectorised version of value_to_qcolor for a whole 1-D array of values."""
-    rng = dmax - dmin
-    if rng == 0:
-        t = np.zeros_like(values, dtype=np.float32)
-    else:
-        t = (values.astype(np.float32) - dmin) / rng
-    t = np.clip(t, 0.0, 1.0)
-    if reversed_:
-        t = 1.0 - t
-
-    # Vectorised mirror of ramp_color(): blue → yellow → red.
-    r = np.empty_like(t)
-    g = np.empty_like(t)
-    b = np.empty_like(t)
-    lo = t <= 0.5
-    hi = ~lo
-
-    s1 = t[lo] * 2
-    r[lo] = s1 * 255
-    g[lo] = s1 * 255
-    b[lo] = (1.0 - s1) * 255
-
-    s2 = (t[hi] - 0.5) * 2
-    r[hi] = 255
-    g[hi] = (1.0 - s2) * 255
-    b[hi] = 0
-
-    r_list = r.astype(np.uint8).tolist()
-    g_list = g.astype(np.uint8).tolist()
-    b_list = b.astype(np.uint8).tolist()
-    return [QColor(ri, gi, bi, alpha) for ri, gi, bi in zip(r_list, g_list, b_list)]
 
 
 def observable_row(
@@ -278,27 +259,122 @@ def observable_row(
     return np.clip(out, 0.0, 1.0)
 
 
-def edge_colors_for_timestep(
+def edge_ramp_positions(
     key: str,
     idx: int,
     values: dict[str, np.ndarray],
     domains: dict[str, tuple[float, float]],
-    alpha: int = 176,
     jam: np.ndarray | None = None,
-) -> list[QColor]:
+) -> np.ndarray:
     """
-    Build the QColor list for ONE timestep of ONE observable, on demand.
-    Call this from the UI whenever the slider moves / the observable
-    changes - it's cheap (O(n_edges)) and replaces precompute_all_colors().
+    Where each edge sits on the colour scale, in [0, 1], for ONE timestep of
+    ONE observable: the value placed in its domain, reversed for observables
+    whose scale runs the other way (speed). ramp_color(t) is the colour.
 
     Pass *jam* (from jam_density_vpk) to enable the "density_norm" observable.
     """
     row = observable_row(key, idx, values, jam)
     if row.size == 0:
-        return []
+        return np.zeros(0, dtype=np.float32)
     dmin, dmax = domains.get(key, (0.0, 1.0))
-    rev = EDGE_OBSERVABLE_CONFIG.get(key, {}).get("reverseColorScale", False)
-    return _row_to_colors(row, dmin, dmax, rev, alpha)
+    rng = dmax - dmin
+    if rng == 0:
+        t = np.zeros_like(row, dtype=np.float32)
+    else:
+        t = (row.astype(np.float32) - dmin) / rng
+    t = np.clip(t, 0.0, 1.0)
+    if EDGE_OBSERVABLE_CONFIG.get(key, {}).get("reverseColorScale", False):
+        t = 1.0 - t
+    return t
+
+
+# ── Road classes ──────────────────────────────────────────────────────────────
+
+# OSM highway values, by how important a road is on a map: 0 = motorway/trunk,
+# 1 = main road, 2 = local road, 3 = minor street. DSF reads this as the edge
+# "type" on import, but does not write it to the database (yet).
+_OSM_ROAD_CLASS: dict[str, int] = {
+    "motorway": 0,
+    "motorway_link": 0,
+    "trunk": 0,
+    "trunk_link": 0,
+    "primary": 1,
+    "primary_link": 1,
+    "secondary": 1,
+    "secondary_link": 1,
+    "tertiary": 2,
+    "tertiary_link": 2,
+    "unclassified": 2,
+    "residential": 3,
+    "living_street": 3,
+    "service": 3,
+    "road": 3,
+}
+
+
+def road_classes(edges: list[dict[str, Any]]) -> np.ndarray:
+    """
+    Importance class per edge (int8, 0 = motorway/trunk … 3 = minor street),
+    used by the map to show only the main roads when zoomed out.
+
+    Taken from the edge's OSM "type" when the database has one (a list such as
+    "primary,secondary" counts as its most important entry), otherwise inferred
+    from the speed limit and lanes:
+
+        >= 80 km/h                -> 0
+        >= 60 km/h or >= 2 lanes  -> 1
+        >= 40 km/h                -> 2
+        otherwise                 -> 3
+
+    A street's speed limit and lane count change along it, so inferred
+    classes are then evened out per street: every edge of a named street gets
+    the most important class found along it. Without this, main roads show up
+    zoomed out as scattered fragments.
+
+    The inference cannot tell a 50 km/h avenue from a 50 km/h side street;
+    adding the type column to the database makes the classes exact.
+    """
+    out = np.empty(len(edges), dtype=np.int8)
+    inferred = np.zeros(len(edges), dtype=bool)
+    for i, e in enumerate(edges):
+        known = [
+            _OSM_ROAD_CLASS[part.strip()]
+            for part in str(e.get("type") or "").split(",")
+            if part.strip() in _OSM_ROAD_CLASS
+        ]
+        if known:
+            out[i] = min(known)
+            continue
+        inferred[i] = True
+        # maxspeed is stored in m/s; rounding to km/h stops 22.22 m/s
+        # (80 km/h) from landing at 79.99 and dropping a class.
+        kmh = round(float(e.get("maxspeed") or 0.0) * 3.6)
+        lanes = int(e.get("nlanes") or 1)
+        if kmh >= 80:
+            out[i] = 0
+        elif kmh >= 60 or lanes >= 2:
+            out[i] = 1
+        elif kmh >= 40:
+            out[i] = 2
+        else:
+            out[i] = 3
+
+    best: dict[str, int] = {}
+    keys: list[str | None] = []
+    for i, e in enumerate(edges):
+        name = str(e.get("name") or "").strip().lower()
+        key = name if inferred[i] and name not in _PLACEHOLDER_NAMES else None
+        keys.append(key)
+        if key is not None:
+            best[key] = min(best.get(key, 3), int(out[i]))
+    for i, key in enumerate(keys):
+        if key is not None:
+            out[i] = best[key]
+    return out
+
+
+# Names DSF and OSM exports give streets without one: not a street to group by.
+_PLACEHOLDER_NAMES = frozenset({"", "no_name", "unknown", "n/a", "none"})
 
 
 # ── Geometry parsing ──────────────────────────────────────────────────────────
@@ -331,14 +407,42 @@ def parse_linestring(wkt: str) -> list[tuple[float, float]]:
 
 
 def get_simulations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    cur = conn.execute("SELECT id, name FROM simulation_info ORDER BY id")
-    return [{"id": row[0], "name": row[1] or f"Simulation {row[0]}"} for row in cur]
+    """
+    Every simulation in the file. network_id and dsf_version exist only from
+    schema v2 (DSF 8.1.0) on, and are None for older files.
+    """
+    cols = _columns(conn, "simulation_info")
+    optional = ("init_time", "end_time", "network_id", "dsf_version")
+    select = ", ".join(c if c in cols else f"NULL AS {c}" for c in optional)
+    cur = conn.execute(f"SELECT id, name, {select} FROM simulation_info ORDER BY id")
+    return [
+        {
+            "id": row[0],
+            "name": row[1] or f"Simulation {row[0]}",
+            **dict(zip(optional, row[2:])),
+        }
+        for row in cur
+    ]
 
 
-def load_edges(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def load_edges(
+    conn: sqlite3.Connection, network_id: int | None = None
+) -> list[dict[str, Any]]:
+    """
+    The streets of one network. A schema-v2 file stores any number of networks,
+    told apart by network_id; a v1 file stores one, and *network_id* is ignored.
+
+    The OSM road "type" is read too when the table has that column (see
+    road_classes); DSF does not write it today.
+    """
+    where, params = "", ()
+    if _is_multi_network(conn):
+        where, params = " WHERE network_id IS ?", (network_id,)
+    road_type = ", type" if "type" in _columns(conn, "edges") else ""
     cur = conn.execute(
-        "SELECT id, source, target, length, maxspeed, name, nlanes, geometry, coilcode "
-        "FROM edges"
+        "SELECT id, source, target, length, maxspeed, name, nlanes, geometry, coilcode"
+        f"{road_type} FROM edges{where}",
+        params,
     )
     cols = [d[0] for d in cur.description]
     edges = []
@@ -390,9 +494,9 @@ def load_road_data(
         Called every PROGRESS_ROW_INTERVAL rows. Return False to abort, which
         raises LoadCancelled.
     vehicle_length
-        Skips estimate_mean_vehicle_length, which scans *every* simulation in
-        the file and so gives the same answer for all of them: a caller
-        switching simulations within one file can pass the value it already has
+        Skips estimate_mean_vehicle_length, which scans *every* simulation on
+        the network and so gives the same answer for all of them: a caller
+        switching simulations on one network can pass the value it already has
         and save that second scan.
 
     Returns
@@ -417,10 +521,18 @@ def load_road_data(
     id_to_idx = {eid: i for i, eid in enumerate(edge_ids)}
     n_edges = len(edge_ids)
     tt_expr = _travel_time_expr(conn)
+    init_time, network_id = _simulation_origin(conn, sim_id)
 
+    # In a multi-network file an edge id is unique only within its network.
+    net_join, params = "", (sim_id,)
+    if _is_multi_network(conn):
+        net_join, params = " AND e.network_id IS ?", (network_id, sim_id)
+
+    # time_step, not datetime: schema v2 no longer stores the datetime (it is
+    # init_time + time_step), and in v1 the two always agreed.
     cur = conn.execute(
         f"""
-        SELECT r.datetime,
+        SELECT r.time_step,
                r.street_id,
                r.density_vpk,
                r.avg_speed_kph,
@@ -428,11 +540,11 @@ def load_road_data(
                r.n_observations,
                r.queue_length
         FROM road_data r
-        LEFT JOIN edges e ON e.id = r.street_id
+        LEFT JOIN edges e ON e.id = r.street_id{net_join}
         WHERE r.simulation_id = ?
-        ORDER BY r.datetime, r.street_id
+        ORDER BY r.time_step, r.street_id
         """,
-        (sim_id,),
+        params,
     )
 
     datetimes: list[datetime.datetime] = []
@@ -449,8 +561,8 @@ def load_road_data(
     nm = np.zeros(n_edges, dtype=np.float32)
     qm = np.zeros(n_edges, dtype=np.float32)
 
-    def _flush(ts_str: str):
-        datetimes.append(_parse_dt(ts_str))
+    def _flush(time_step: int):
+        datetimes.append(init_time + datetime.timedelta(seconds=time_step))
         # .copy() so the next frame's in-place writes don't corrupt this one
         density_frames.append(dm.copy())
         speed_frames.append(sm.copy())
@@ -524,10 +636,10 @@ def load_road_data(
             "domains": domains,
             "jam_density": jam_density_vpk(edges, vehicle_length),
             "vehicle_length_m": vehicle_length,
-            "vehicle_length_source": "carried over from this database",
+            "vehicle_length_source": "carried over from this network",
         }
 
-    vehicle_length, witnesses = estimate_mean_vehicle_length(conn, edges)
+    vehicle_length, witnesses = estimate_mean_vehicle_length(conn, edges, network_id)
     lo, hi = PLAUSIBLE_VEHICLE_LENGTH_M
     if not (np.isfinite(vehicle_length) and lo <= vehicle_length <= hi):
         source = (
@@ -556,6 +668,7 @@ def load_global_data(
     Load aggregated per-timestep statistics (for the chart).
     Tries avg_stats / avgstats first, falls back to GROUP BY on road_data.
     """
+    init_time, _network_id = _simulation_origin(conn, sim_id)
     tables = {
         row[0]
         for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -579,14 +692,16 @@ def load_global_data(
         if metric_cols:
             col_sql = ", ".join(metric_cols)
             cur = conn.execute(
-                f"SELECT datetime, {col_sql} "
+                f"SELECT time_step, {col_sql} "
                 f"FROM {agg_table} "
-                f"WHERE simulation_id = ? ORDER BY datetime",
+                f"WHERE simulation_id = ? ORDER BY time_step",
                 (sim_id,),
             )
             rows = []
             for r in cur:
-                entry: dict[str, Any] = {"datetime": _parse_dt(r[0])}
+                entry: dict[str, Any] = {
+                    "datetime": init_time + datetime.timedelta(seconds=r[0])
+                }
                 for i, col in enumerate(metric_cols):
                     entry[col] = float(r[i + 1] or 0)
                 rows.append(entry)
@@ -596,14 +711,14 @@ def load_global_data(
     count_expr = "SUM(counts)" if "counts" in road_cols else "COUNT(*)"
     cur = conn.execute(
         f"""
-        SELECT datetime,
+        SELECT time_step,
                AVG(density_vpk)  AS mean_density_vpk,
                AVG(avg_speed_kph) AS mean_speed_kph,
                {count_expr}       AS total_count
         FROM road_data
         WHERE simulation_id = ?
-        GROUP BY datetime
-        ORDER BY datetime
+        GROUP BY time_step
+        ORDER BY time_step
         """,
         (sim_id,),
     )
@@ -611,7 +726,7 @@ def load_global_data(
     for r in cur:
         rows.append(
             {
-                "datetime": _parse_dt(r[0]),
+                "datetime": init_time + datetime.timedelta(seconds=r[0]),
                 "mean_density_vpk": float(r[1] or 0),
                 "mean_speed_kph": float(r[2] or 0),
                 "total_count": float(r[3] or 0),
@@ -620,7 +735,93 @@ def load_global_data(
     return rows
 
 
+# ── Deletion ──────────────────────────────────────────────────────────────────
+
+
+def delete_simulations(conn: sqlite3.Connection, sim_ids: list[int]) -> None:
+    """
+    Remove simulations *sim_ids* and every row that belongs to them, atomically.
+
+    Every table with a simulation_id column is cleared, found from the schema
+    rather than listed here, so tables a later DSF adds are covered too. In a
+    schema-v2 file a network the deleted simulations ran on is dropped as well
+    once no simulation is left on it; DSF writes it again if a later run needs it.
+
+    The file does not shrink by itself: freed pages are reused by later writes
+    until a VACUUM.
+    """
+    if not sim_ids:
+        return
+    marks = ", ".join("?" * len(sim_ids))
+    tables = [
+        name
+        for (name,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+        if name != "simulation_info" and "simulation_id" in _columns(conn, name)
+    ]
+    multi_network = _is_multi_network(conn)
+    with conn:  # one transaction: all of it, or none of it on any error
+        networks: list[int] = []
+        if multi_network:
+            networks = [
+                net
+                for (net,) in conn.execute(
+                    f"SELECT DISTINCT network_id FROM simulation_info "
+                    f"WHERE id IN ({marks}) AND network_id IS NOT NULL",
+                    sim_ids,
+                )
+            ]
+        for table in tables:
+            conn.execute(
+                f'DELETE FROM "{table}" WHERE simulation_id IN ({marks})', sim_ids
+            )
+        conn.execute(f"DELETE FROM simulation_info WHERE id IN ({marks})", sim_ids)
+        for net in networks:
+            if conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM simulation_info WHERE network_id = ?)",
+                (net,),
+            ).fetchone()[0]:
+                continue
+            for table in ("edges", "nodes"):
+                if "network_id" in _columns(conn, table):
+                    conn.execute(f"DELETE FROM {table} WHERE network_id = ?", (net,))
+
+
 # ── Internal ──────────────────────────────────────────────────────────────────
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """Column names of *table*; empty if it does not exist."""
+    return {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+
+
+def _is_multi_network(conn: sqlite3.Connection) -> bool:
+    """
+    True for schema v2 (DSF >= 8.1.0) and later, where edges and nodes are keyed
+    by (network_id, id) and one file can hold several networks.
+    """
+    return "network_id" in _columns(conn, "edges")
+
+
+def _simulation_origin(
+    conn: sqlite3.Connection, sim_id: int
+) -> tuple[datetime.datetime, int | None]:
+    """
+    (init_time, network_id) of simulation *sim_id*.
+
+    Every timestep's datetime is init_time + time_step seconds - exactly what
+    DSF's own *_view views compute. network_id is None before schema v2.
+    """
+    has_net = "network_id" in _columns(conn, "simulation_info")
+    row = conn.execute(
+        f"SELECT init_time, {'network_id' if has_net else 'NULL'} "
+        "FROM simulation_info WHERE id = ?",
+        (sim_id,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        raise ValueError(f"Simulation {sim_id} has no init_time in simulation_info.")
+    return _parse_dt(row[0]), row[1]
 
 
 def _parse_dt(value: Any) -> datetime.datetime:

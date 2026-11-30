@@ -1,7 +1,8 @@
 """
 sim_loader.py
 ─────────────
-Reads one simulation's time series on a worker thread.
+Reads one simulation's time series on a worker thread, and deletes
+simulations on one.
 
 Why off the GUI thread
 ──────────────────────
@@ -24,7 +25,12 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 
-from .database import LoadCancelled, load_global_data, load_road_data
+from .database import (
+    LoadCancelled,
+    delete_simulations,
+    load_global_data,
+    load_road_data,
+)
 
 
 class SimulationLoader(QObject):
@@ -92,3 +98,45 @@ class SimulationLoader(QObject):
     def _on_rows(self, rows: int) -> bool:
         self.progress.emit(rows)
         return not self._cancel.is_set()
+
+
+class SimulationDeleter(QObject):
+    """
+    Deletes simulations, then optionally compacts the file, off the GUI thread.
+
+    Deleting from an unindexed road_data is a full scan, and VACUUM rewrites the
+    whole file: both take long enough on a big database to freeze the window.
+    Not cancellable - the delete is one transaction and VACUUM cannot be stopped
+    half way.
+
+    Emits exactly one `done(deleted, error)`. deleted is True once the rows are
+    gone, even if the compaction afterwards failed, so the caller can refresh
+    its view of the file and still report the error.
+    """
+
+    done = Signal(bool, str)
+
+    def __init__(self, db_path: Path | str, sim_ids: list[int], vacuum: bool):
+        super().__init__()
+        self._db_path = str(db_path)
+        self._sim_ids = list(sim_ids)
+        self._vacuum = vacuum
+
+    def run(self) -> None:
+        deleted = False
+        conn: sqlite3.Connection | None = None
+        try:
+            # Same lock wait as DSF's busy_timeout, so a file a simulation is
+            # still writing gives "database is locked" instead of hanging.
+            conn = sqlite3.connect(self._db_path, timeout=5.0)
+            delete_simulations(conn, self._sim_ids)
+            deleted = True
+            if self._vacuum:
+                conn.execute("VACUUM")
+        except Exception as exc:  # noqa: BLE001 - surfaced to the user verbatim
+            self.done.emit(deleted, str(exc))
+            return
+        finally:
+            if conn is not None:
+                conn.close()
+        self.done.emit(True, "")

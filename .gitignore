@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# CARTO basemap API key (read by assets/map_widget.py)
+map_key.txt
