@@ -64,7 +64,7 @@ from .database import (
     observable_row,
     ramp_color,
 )
-from .map_widget import MapWidget
+from .map_widget import BASEMAPS, MapWidget
 from .overlays import (
     CHART_SIZES,
     DEFAULT_CHART_SIZE,
@@ -602,8 +602,9 @@ class MainWindow(QMainWindow):
         # Tile style
         tb.addWidget(QLabel(" Tiles: "))
         self._tile_combo = QComboBox()
-        self._tile_combo.addItems(["Inverted (dark)", "Grayscale", "Normal"])
-        self._tile_combo.currentIndexChanged.connect(self._on_tile_filter_changed)
+        for key, bm in BASEMAPS.items():
+            self._tile_combo.addItem(bm["label"], userData=key)
+        self._tile_combo.currentIndexChanged.connect(self._on_basemap_changed)
         tb.addWidget(self._tile_combo)
 
         # Zoomed out, the map shows only the main roads, like a street map;
@@ -1471,9 +1472,8 @@ class MainWindow(QMainWindow):
     # ── Toolbar handlers ──────────────────────────────────────────────────────
 
     @Slot(int)
-    def _on_tile_filter_changed(self, index: int):
-        modes = ["invert", "gray", "normal"]
-        self._map.set_tile_filter(modes[index])
+    def _on_basemap_changed(self, index: int):
+        self._map.set_basemap(self._tile_combo.itemData(index))
 
     @Slot(bool)
     def _on_all_roads_toggled(self, show: bool):

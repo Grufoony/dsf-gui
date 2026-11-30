@@ -1,8 +1,8 @@
 """
 map_widget.py
 ─────────────
-Custom PySide6 widget that combines an OpenStreetMap slippy-map tile layer
-with a QPainter-based road-network edge overlay.
+Custom PySide6 widget that combines a slippy-map basemap (see BASEMAPS) with
+a QPainter-based road-network edge overlay.
 
 Coordinate systems
 ──────────────────
@@ -36,13 +36,15 @@ Performance notes
 - Hit testing (hover + click) is the same numpy bounding-box test, then exact
   point-segment distance on the few edges near the cursor.
 - Placeholder tiles (scaled-up parent tiles shown while the real tile is
-  still loading) are cached per (zoom, tx, ty, filter) so the crop/scale/
-  filter work isn't repeated on every repaint during a pan.
+  still loading) are cached per (layer, zoom, tx, ty) so the crop/scale
+  work isn't repeated on every repaint during a pan.
 """
 
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
 
 import numpy as np
 import requests
@@ -50,13 +52,14 @@ from PySide6.QtCore import (
     QObject,
     QPoint,
     QPointF,
+    QRectF,
     QRunnable,
     Qt,
     QThreadPool,
     Signal,
     Slot,
 )
-from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from .database import ramp_color, road_classes
@@ -76,6 +79,74 @@ _EDGE_ALPHA = 230
 
 # Extra room drawn around the viewport while dragging, in screen pixels.
 _DRAG_MARGIN = 256
+
+# ── Basemaps ──────────────────────────────────────────────────────────────────
+#
+# Each style: menu label; URL templates for the base and for a labels-only layer
+# drawn above the roads (or None); "{r}" in a template becomes "@2x" on a scaled
+# display; loading-area colour (the style's land colour); required credit line.
+# CARTO tiles carry an "API key required" watermark without a key, so those
+# styles are offered only when a key is found: the CARTO_API_KEY environment
+# variable, else map_key.txt in the project folder (git-ignored). Free for
+# non-commercial use: carto.com/basemaps/apikey.
+
+
+def _carto_key() -> str:
+    key = os.environ.get("CARTO_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        return (Path(__file__).resolve().parent / "map_key.txt").read_text().strip()
+    except OSError:
+        return ""
+
+
+_ESRI = (
+    "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/"
+    "{name}/MapServer/tile/{{z}}/{{y}}/{{x}}"
+)
+_ESRI_CREDIT = "© Esri, HERE, Garmin, © OpenStreetMap contributors"
+_CARTO_KEY = _carto_key()
+_CARTO = "https://basemaps.cartocdn.com/{name}/{{z}}/{{x}}/{{y}}{{r}}.png?key=" + (
+    _CARTO_KEY
+)
+_CARTO_CREDIT = "© OpenStreetMap contributors © CARTO"
+
+BASEMAPS: dict[str, dict] = {}
+if _CARTO_KEY:
+    for _key, _label, _name, _bg in (
+        ("carto_dark", "Dark Matter (CARTO)", "dark", (14, 14, 14)),
+        ("carto_light", "Positron (CARTO)", "light", (250, 250, 248)),
+        ("carto_voyager", "Voyager (CARTO)", "rastertiles/voyager", (251, 248, 243)),
+    ):
+        BASEMAPS[_key] = {
+            "label": _label,
+            "base": _CARTO.format(name=f"{_name}_nolabels"),
+            "labels": _CARTO.format(name=f"{_name}_only_labels"),
+            "bg": _bg,
+            "credit": _CARTO_CREDIT,
+        }
+BASEMAPS["esri_dark"] = {
+    "label": "Dark gray (Esri)",
+    "base": _ESRI.format(name="World_Dark_Gray_Base"),
+    "labels": _ESRI.format(name="World_Dark_Gray_Reference"),
+    "bg": (78, 78, 80),
+    "credit": _ESRI_CREDIT,
+}
+BASEMAPS["esri_light"] = {
+    "label": "Light gray (Esri)",
+    "base": _ESRI.format(name="World_Light_Gray_Base"),
+    "labels": _ESRI.format(name="World_Light_Gray_Reference"),
+    "bg": (235, 235, 235),
+    "credit": _ESRI_CREDIT,
+}
+BASEMAPS["osm"] = {
+    "label": "OpenStreetMap",
+    "base": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    "labels": None,
+    "bg": (242, 239, 233),
+    "credit": "© OpenStreetMap contributors",
+}
 
 # ── Coordinate helpers ────────────────────────────────────────────────────────
 
@@ -97,31 +168,6 @@ def world_to_lat_lon(wx: float, wy: float, zoom: int) -> tuple[float, float]:
     return lat, lon
 
 
-# ── Tile filter ───────────────────────────────────────────────────────────────
-
-
-def _apply_filter(pixmap: QPixmap, mode: str) -> QPixmap:
-    """Return a new QPixmap with 'normal', 'gray', or 'invert' applied."""
-    if mode == "normal":
-        return pixmap
-
-    img = pixmap.toImage().convertToFormat(QImage.Format_ARGB32)
-
-    if mode in ("gray", "invert"):
-        img = img.convertToFormat(QImage.Format_Grayscale8).convertToFormat(
-            QImage.Format_ARGB32
-        )
-
-    if mode == "invert":
-        # CompositionMode_Difference with white = bitwise invert of each channel
-        p = QPainter(img)
-        p.setCompositionMode(QPainter.CompositionMode_Difference)
-        p.fillRect(img.rect(), QColor(255, 255, 255))
-        p.end()
-
-    return QPixmap.fromImage(img)
-
-
 # ── Async tile loader ─────────────────────────────────────────────────────────
 #
 # IMPORTANT – Qt threading rule:
@@ -133,21 +179,21 @@ def _apply_filter(pixmap: QPixmap, mode: str) -> QPixmap:
 
 
 class _TileSig(QObject):
-    # Carries raw PNG bytes so the worker never touches QPixmap.
-    ready = Signal(int, int, int, bytes)  # zoom, tx, ty, png_bytes
+    # Carries raw image bytes so the worker never touches QPixmap.
+    ready = Signal(str, int, int, int, bytes)  # layer, zoom, tx, ty, image bytes
 
 
 class _TileJob(QRunnable):
-    def __init__(self, zoom: int, tx: int, ty: int, sig: _TileSig):
+    def __init__(self, layer: str, zoom: int, tx: int, ty: int, sig: _TileSig):
         super().__init__()
+        self._layer = layer  # URL template, with {z} {x} {y} left to fill
         self._z, self._tx, self._ty = zoom, tx, ty
         self._sig = sig
         self.setAutoDelete(True)
 
     @Slot()
     def run(self):
-        sd = ("a", "b", "c")[(self._tx + self._ty) % 3]
-        url = f"https://{sd}.tile.openstreetmap.org/{self._z}/{self._tx}/{self._ty}.png"
+        url = self._layer.format(z=self._z, x=self._tx, y=self._ty)
         payload = b""
         try:
             r = requests.get(
@@ -167,7 +213,7 @@ class _TileJob(QRunnable):
             # what makes a failed tile retryable. Without this it stays pending
             # for the life of the process, is never re-requested, and blocks
             # anything waiting for the tile queue to drain.
-            self._sig.ready.emit(self._z, self._tx, self._ty, payload)
+            self._sig.ready.emit(self._layer, self._z, self._tx, self._ty, payload)
         except RuntimeError:
             # The map widget was destroyed while this job sat in the queue,
             # i.e. the app is shutting down. Nothing left to deliver to.
@@ -231,13 +277,15 @@ class MapWidget(QWidget):
         self._layer_key: tuple | None = None
 
         # ── Tile cache ─────────────────────────────────────────────────────
-        self._raw: dict[tuple, QPixmap] = {}  # {(z, tx, ty): raw pixmap}
-        self._filt: dict[tuple, QPixmap] = {}  # {(z, tx, ty): filtered pixmap}
-        # {(z, tx, ty, filter): scaled placeholder pixmap} — avoids redoing
-        # the crop/scale/filter work on every repaint while a tile loads.
+        # Keyed by (layer, z, tx, ty), layer being the tile URL template, so
+        # each style (and @2x) has its own tiles and a late tile of a style no
+        # longer shown is kept, not drawn.
+        self._raw: dict[tuple, QPixmap] = {}
+        # {(layer, z, tx, ty): scaled placeholder pixmap} — avoids redoing
+        # the crop/scale work on every repaint while a tile loads.
         self._placeholder_cache: dict[tuple, QPixmap] = {}
         self._pending: set[tuple] = set()
-        self.tile_filter: str = "invert"  # 'normal' | 'gray' | 'invert'
+        self.basemap: str = next(iter(BASEMAPS))
 
         # ── Tile thread pool ───────────────────────────────────────────────
         self._sig = _TileSig()
@@ -342,11 +390,11 @@ class MapWidget(QWidget):
         self._show_all_roads = show
         self._invalidate_layer()
 
-    def set_tile_filter(self, mode: str):
-        self.tile_filter = mode
-        self._filt.clear()  # regenerated from raw on next paint
-        self._placeholder_cache.clear()
+    def set_basemap(self, key: str):
+        """Switch to the BASEMAPS style *key*."""
+        self.basemap = key
         self.update()
+        self._request_tiles()
 
     def pending_tile_count(self) -> int:
         """Tiles still in flight for the current viewport."""
@@ -422,26 +470,41 @@ class MapWidget(QWidget):
         ty1 = min(mt, int((top + h) / 256))
         return tx0, ty0, tx1, ty1
 
+    def _layers(self) -> tuple[str, str | None]:
+        """URL templates of the current style's base and labels layers."""
+        bm = BASEMAPS[self.basemap]
+        r = "@2x" if self.devicePixelRatioF() > 1 else ""
+        labels = bm["labels"]
+        return (
+            bm["base"].replace("{r}", r),
+            labels.replace("{r}", r) if labels else None,
+        )
+
     def _request_tiles(self):
         tx0, ty0, tx1, ty1 = self._visible_tile_range()
         z = self.zoom
-        for tx in range(tx0, tx1 + 1):
-            for ty in range(ty0, ty1 + 1):
-                key = (z, tx, ty)
-                if key not in self._raw and key not in self._pending:
-                    self._pending.add(key)
-                    self._pool.start(_TileJob(z, tx, ty, self._sig))
+        for layer in self._layers():
+            if layer is None:
+                continue
+            for tx in range(tx0, tx1 + 1):
+                for ty in range(ty0, ty1 + 1):
+                    key = (layer, z, tx, ty)
+                    if key not in self._raw and key not in self._pending:
+                        self._pending.add(key)
+                        self._pool.start(_TileJob(layer, z, tx, ty, self._sig))
 
-    @Slot(int, int, int, bytes)
-    def _on_tile_ready(self, z: int, tx: int, ty: int, data: bytes):
+    @Slot(str, int, int, int, bytes)
+    def _on_tile_ready(self, layer: str, z: int, tx: int, ty: int, data: bytes):
         """
         Called in the main thread via a queued signal connection.
         QPixmap is created here — the only safe place.
         """
-        key = (z, tx, ty)
+        key = (layer, z, tx, ty)
         self._pending.discard(key)
         pm = QPixmap()
         if pm.loadFromData(data):
+            # An @2x tile is 512 px: drawn into the same 256 logical px.
+            pm.setDevicePixelRatio(pm.width() / 256)
             self._raw[key] = pm
             # This tile may now serve as a source for placeholders at other
             # zoom levels (or be drawn directly itself); either way any
@@ -450,18 +513,9 @@ class MapWidget(QWidget):
             self._placeholder_cache.clear()
             self.update()
 
-    def _filtered_tile(self, z: int, tx: int, ty: int) -> QPixmap | None:
-        key = (z, tx, ty)
-        raw = self._raw.get(key)
-        if raw is None:
-            return None
-        if key not in self._filt:
-            self._filt[key] = _apply_filter(raw, self.tile_filter)
-        return self._filt[key]
-
-    def _placeholder_tile(self, tx: int, ty: int) -> QPixmap | None:
+    def _placeholder_tile(self, layer: str, tx: int, ty: int) -> QPixmap | None:
         """Return a scaled parent tile while the real one loads (cached)."""
-        cache_key = (self.zoom, tx, ty, self.tile_filter)
+        cache_key = (layer, self.zoom, tx, ty)
         cached = self._placeholder_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -471,18 +525,18 @@ class MapWidget(QWidget):
             if pz < 0:
                 break
             ptx, pty = tx >> dz, ty >> dz
-            # Reuse the already-cached filtered parent tile instead of
-            # re-running _apply_filter on every call.
-            src = self._filtered_tile(pz, ptx, pty)
+            src = self._raw.get((layer, pz, ptx, pty))
             if src is None:
                 continue
-            portion = 256 >> dz
+            size = src.width()  # in device pixels: 512 for an @2x tile
+            portion = size >> dz
             ox = (tx % (1 << dz)) * portion
             oy = (ty % (1 << dz)) * portion
             cropped = src.copy(ox, oy, portion, portion)
             result = cropped.scaled(
-                256, 256, Qt.IgnoreAspectRatio, Qt.FastTransformation
+                size, size, Qt.IgnoreAspectRatio, Qt.FastTransformation
             )
+            result.setDevicePixelRatio(src.devicePixelRatio())
             self._placeholder_cache[cache_key] = result
             return result
         return None
@@ -492,30 +546,54 @@ class MapWidget(QWidget):
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), QColor(30, 30, 30))
+        bm = BASEMAPS[self.basemap]
+        p.fillRect(self.rect(), QColor(*bm["bg"]))
+        base, labels = self._layers()
 
-        self._draw_tiles(p)
+        self._draw_tiles(p, base, placeholders=True)
 
         if self.edges:
             self._draw_road_layer(p)
+        # Names go above the roads so congestion does not hide them. No
+        # placeholders: scaled-up text looks wrong; labels just appear.
+        if labels:
+            self._draw_tiles(p, labels, placeholders=False)
+        if self.edges:
             self._draw_edge_highlight(p)
 
         if self.highlighted_node:
             self._draw_node_highlight(p)
 
+        self._draw_credit(p, bm["credit"], dark=sum(bm["bg"]) < 384)
         p.end()
 
-    def _draw_tiles(self, p: QPainter):
+    def _draw_tiles(self, p: QPainter, layer: str, placeholders: bool):
         left = self._cx - self.width() * 0.5
         top = self._cy - self.height() * 0.5
         tx0, ty0, tx1, ty1 = self._visible_tile_range()
         for tx in range(tx0, tx1 + 1):
             for ty in range(ty0, ty1 + 1):
-                pm = self._filtered_tile(self.zoom, tx, ty) or self._placeholder_tile(
-                    tx, ty
-                )
+                pm = self._raw.get((layer, self.zoom, tx, ty))
+                if pm is None and placeholders:
+                    pm = self._placeholder_tile(layer, tx, ty)
                 if pm:
                     p.drawPixmap(int(tx * 256 - left), int(ty * 256 - top), pm)
+
+    def _draw_credit(self, p: QPainter, text: str, dark: bool):
+        """The tile provider's required attribution, bottom-right."""
+        p.save()
+        font = p.font()
+        font.setPointSizeF(7.5)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        w, h = fm.horizontalAdvance(text) + 10, fm.height() + 2
+        rect = QRectF(self.width() - w, self.height() - h, w, h)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 140) if dark else QColor(255, 255, 255, 180))
+        p.drawRect(rect)
+        p.setPen(QColor(210, 210, 210) if dark else QColor(60, 60, 60))
+        p.drawText(rect, Qt.AlignCenter, text)
+        p.restore()
 
     def _invalidate_layer(self):
         self._layer_key = None
@@ -688,7 +766,6 @@ class MapWidget(QWidget):
         self._cx = bwx * scale - mx + self.width() * 0.5
         self._cy = bwy * scale - my + self.height() * 0.5
 
-        self._filt.clear()
         self._placeholder_cache.clear()
         self.update()
         self._request_tiles()
