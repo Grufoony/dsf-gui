@@ -28,6 +28,8 @@ import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -45,6 +47,8 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStyle,
     QStyleOptionSlider,
+    QTableWidget,
+    QTableWidgetItem,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -68,7 +72,7 @@ from .overlays import (
     format_tick,
     pretty_metric,
 )
-from .sim_loader import SimulationLoader
+from .sim_loader import SimulationDeleter, SimulationLoader
 from .video_export import FFmpegSink, VideoRecorder, even_size, ffmpeg_path, fit
 
 try:
@@ -288,6 +292,16 @@ class ChartWidget(QWidget):
         """
         self._global_data = data
         if not data:
+            # Nothing left to plot (the file's last simulation was deleted):
+            # blank the chart rather than leave the old curve up.
+            self._col_selector.blockSignals(True)
+            self._col_selector.clear()
+            self._col_selector.blockSignals(False)
+            self._current_col = ""
+            if _HAS_MPL:
+                self._ax.clear()
+                self._marker_line = None
+                self._canvas.draw()
             return
         cols = [k for k in data[0] if k != "datetime"]
         self._col_selector.blockSignals(True)
@@ -421,6 +435,74 @@ class SimulationDialog(QDialog):
         return self._combo.currentData()
 
 
+class SimulationManagerDialog(QDialog):
+    """
+    Every simulation in the open file, one per row; accepted with the rows the
+    user picked for deletion. Network and DSF version exist only in files
+    written by DSF 8.1.0 or later and show as "—" otherwise.
+    """
+
+    _COLUMNS = ("ID", "Name", "Start", "End", "Network", "DSF version")
+
+    def __init__(self, simulations: list[dict], current_id: int | None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Simulations")
+        self.resize(760, 360)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            QLabel(
+                "Select the simulations to delete (Ctrl/Shift for several). "
+                "The one on screen is in bold."
+            )
+        )
+
+        self._table = QTableWidget(len(simulations), len(self._COLUMNS))
+        self._table.setHorizontalHeaderLabels(self._COLUMNS)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._table.verticalHeader().setVisible(False)
+        for row, sim in enumerate(simulations):
+            cells = (
+                sim["id"],
+                sim["name"],
+                sim.get("init_time"),
+                sim.get("end_time"),
+                sim.get("network_id"),
+                sim.get("dsf_version"),
+            )
+            for col, value in enumerate(cells):
+                item = QTableWidgetItem("—" if value is None else str(value))
+                if col == 0:
+                    item.setData(Qt.UserRole, sim["id"])
+                if sim["id"] == current_id:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                self._table.setItem(row, col, item)
+        self._table.resizeColumnsToContents()
+        self._table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self._table)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Close)
+        self._delete_btn = btns.addButton(
+            "Delete selected…", QDialogButtonBox.DestructiveRole
+        )
+        self._delete_btn.setEnabled(False)
+        self._delete_btn.clicked.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        self._table.itemSelectionChanged.connect(self._on_selection_changed)
+        layout.addWidget(btns)
+
+    def _on_selection_changed(self):
+        self._delete_btn.setEnabled(bool(self.selected_ids()))
+
+    def selected_ids(self) -> list[int]:
+        rows = sorted({index.row() for index in self._table.selectedIndexes()})
+        return [self._table.item(row, 0).data(Qt.UserRole) for row in rows]
+
+
 # ── Main window ───────────────────────────────────────────────────────────────
 
 
@@ -448,13 +530,23 @@ class MainWindow(QMainWindow):
         self._db_path: Path | None = None
         self._simulations: list[dict] = []
         self._sim_id: int | None = None
-        # The vehicle length is measured over every simulation in a file, so it
-        # is cached here and the second scan skipped on a switch.
-        self._file_vehicle_length: float | None = None
+        # Road network the edges on screen belong to. Always None before schema
+        # v2 (DSF 8.1.0), where a file holds a single network.
+        self._network_id: int | None = None
+        # The vehicle length is measured over every simulation on a network, so
+        # it is cached here and the second scan skipped on a switch within it.
+        self._network_vehicle_length: float | None = None
         self._sim_loader: SimulationLoader | None = None
         self._sim_thread: QThread | None = None
         self._sim_load_progress: QProgressDialog | None = None
-        self._sim_reuse_geometry: bool = False
+        # Geometry of another network, read for the load in flight and installed
+        # only once it succeeds; None while the load reuses the current one.
+        self._sim_load_edges: list[dict] | None = None
+
+        # ── Deletion in flight ─────────────────────────────────────────────
+        self._deleter: SimulationDeleter | None = None
+        self._delete_thread: QThread | None = None
+        self._delete_progress: QProgressDialog | None = None
 
         # ── Recording state ────────────────────────────────────────────────
         # Chosen window; None means "whichever end of the timeline".
@@ -500,6 +592,11 @@ class MainWindow(QMainWindow):
         )
         self._sim_combo.currentIndexChanged.connect(self._on_sim_combo_changed)
         tb.addWidget(self._sim_combo)
+
+        self._act_manage = QAction("🗂  Simulations…", self)
+        self._act_manage.setToolTip("List the simulations in this file and delete them")
+        self._act_manage.triggered.connect(self._manage_simulations)
+        tb.addAction(self._act_manage)
         tb.addSeparator()
 
         # Tile style
@@ -735,6 +832,9 @@ class MainWindow(QMainWindow):
     # ── Database loading ──────────────────────────────────────────────────────
 
     def _load_db(self):
+        if self._deleter is not None:
+            self.statusBar().showMessage("Wait for the deletion to finish", 4000)
+            return
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Open Simulation Database",
@@ -786,10 +886,12 @@ class MainWindow(QMainWindow):
             if not accepted:
                 return
 
-        # Geometry is shared by every simulation in the file (edges has no
-        # simulation_id), so it is read once here and reused across switches.
+        # Geometry is shared by every simulation on the same network (edges has
+        # no simulation_id), so it is read once here and reused across switches
+        # within that network.
+        network_id = next(s["network_id"] for s in sims if s["id"] == sim_id)
         try:
-            edges = load_edges(conn)
+            edges = load_edges(conn, network_id)
         except Exception as exc:  # noqa: BLE001 - malformed geometry/SQL, show it
             QMessageBox.critical(self, "Error", f"Failed to load edges:\n{exc}")
             return
@@ -800,11 +902,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Error", "No edges found in database.")
             return
 
-        self._edges = edges
         self._simulations = sims
-        self._file_vehicle_length = None  # re-measured for a newly opened file
         self._populate_sim_combo(sim_id)
-        self._start_simulation_load(sim_id, reuse_geometry=False)
+        self._start_simulation_load(sim_id, edges=edges)
 
     # ── Simulation switching ──────────────────────────────────────────────────
 
@@ -823,17 +923,58 @@ class MainWindow(QMainWindow):
     @Slot(int)
     def _on_sim_combo_changed(self, _index: int):
         sim_id = self._sim_combo.currentData()
-        if sim_id is None or sim_id == self._sim_id or self._sim_loader is not None:
+        if (
+            sim_id is None
+            or sim_id == self._sim_id
+            or self._sim_loader is not None
+            or self._deleter is not None
+        ):
             return
-        self._start_simulation_load(sim_id, reuse_geometry=True)
+        self._switch_simulation(sim_id)
 
-    def _start_simulation_load(self, sim_id: int, *, reuse_geometry: bool):
+    def _switch_simulation(self, sim_id: int):
+        """
+        Show another simulation of the open file.
+
+        On the same network the map is left exactly as it is. A schema-v2 file
+        can also hold runs on other networks: then that network's geometry is
+        read here and the load re-fits the map to it.
+        """
+        network_id = next(
+            (s["network_id"] for s in self._simulations if s["id"] == sim_id), None
+        )
+        if network_id == self._network_id:
+            self._start_simulation_load(sim_id)
+            return
+        try:
+            conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True)
+            try:
+                edges = load_edges(conn, network_id)
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001 - malformed geometry/SQL, show it
+            self._populate_sim_combo(self._sim_id)
+            QMessageBox.critical(self, "Error", f"Failed to load edges:\n{exc}")
+            return
+        if not edges:
+            self._populate_sim_combo(self._sim_id)
+            QMessageBox.critical(
+                self, "Error", f"No edges found for network {network_id}."
+            )
+            return
+        self._start_simulation_load(sim_id, edges=edges)
+
+    def _start_simulation_load(self, sim_id: int, *, edges: list[dict] | None = None):
         """
         Read one simulation on a worker thread, behind a cancellable dialog.
 
         The read is seconds long. On the GUI thread it would freeze the window -
         and, because Qt would never get an event-loop turn, whatever widget
         triggered the load would stay painted on screen until it finished.
+
+        *edges* is the geometry of a newly opened file or of another network;
+        it replaces the current one only if the load succeeds. Without it the
+        simulation is read against the edges already on screen.
         """
         if self._db_path is None or self._sim_loader is not None:
             return
@@ -848,9 +989,12 @@ class MainWindow(QMainWindow):
         self._sim_load_progress.setAutoReset(False)
         self._sim_load_progress.setValue(0)
 
-        loader = SimulationLoader(
-            self._db_path, sim_id, self._edges, self._file_vehicle_length
-        )
+        if edges is None:
+            loader = SimulationLoader(
+                self._db_path, sim_id, self._edges, self._network_vehicle_length
+            )
+        else:  # new geometry: the vehicle length is measured again for it
+            loader = SimulationLoader(self._db_path, sim_id, edges)
         thread = QThread(self)
         loader.moveToThread(thread)
         thread.started.connect(loader.run)
@@ -865,7 +1009,7 @@ class MainWindow(QMainWindow):
         # loader's threading.Event from here is the thread-safe way in.
         self._sim_load_progress.canceled.connect(self._cancel_sim_load)
 
-        self._sim_reuse_geometry = reuse_geometry
+        self._sim_load_edges = edges
         self._sim_loader = loader
         self._sim_thread = thread
         thread.start()
@@ -882,7 +1026,7 @@ class MainWindow(QMainWindow):
 
     @Slot(object, str)
     def _on_sim_loaded(self, result, error: str):
-        reuse_geometry = self._sim_reuse_geometry
+        new_edges, self._sim_load_edges = self._sim_load_edges, None
         if self._sim_load_progress is not None:
             self._sim_load_progress.reset()
             self._sim_load_progress.deleteLater()
@@ -921,7 +1065,7 @@ class MainWindow(QMainWindow):
             result["sim_id"],
             bundle,
             result["global_data"],
-            reuse_geometry=reuse_geometry,
+            new_edges=new_edges,
         )
 
     def _apply_simulation(
@@ -930,16 +1074,18 @@ class MainWindow(QMainWindow):
         bundle: dict,
         global_data: list[dict],
         *,
-        reuse_geometry: bool,
+        new_edges: list[dict] | None,
     ):
         """
         Install a freshly loaded simulation.
 
-        With reuse_geometry the map is not touched at all - no set_edges, no
+        Without new_edges the map is not touched at all - no set_edges, no
         fit_bounds - so zoom and centre stay exactly where the user left them,
         and the time position, recording marks, selected edge and colour
-        settings are carried across too.
+        settings are carried across too. With them (a new file, or a run on
+        another network) the map is rebuilt and re-fitted.
         """
+        reuse_geometry = new_edges is None
         # What to carry over, captured before anything is replaced
         old_datetimes = self._datetimes
         old_idx = self._current_idx
@@ -948,6 +1094,12 @@ class MainWindow(QMainWindow):
         old_col = self._chart.current_column()
 
         self._sim_id = sim_id
+        self._network_id = next(
+            (s["network_id"] for s in self._simulations if s["id"] == sim_id), None
+        )
+        if not reuse_geometry:
+            self._edges = new_edges
+            self._network_vehicle_length = None  # re-measured for the new network
         self._datetimes = bundle["datetimes"]
         self._values = bundle["values"]
         self._obs_domains = bundle["domains"]
@@ -956,10 +1108,10 @@ class MainWindow(QMainWindow):
         self._vehicle_length_source = bundle.get("vehicle_length_source", "")
         self._obs_domains["density_norm"] = (0.0, self._norm_max_spin.value())
         self._global_data = global_data
-        # Measured over every simulation in the file, so it holds for the next
-        # switch too and that second full scan can be skipped.
-        if self._file_vehicle_length is None and math.isfinite(self._vehicle_length):
-            self._file_vehicle_length = self._vehicle_length
+        # Measured over every simulation on the network, so it holds for the
+        # next switch within it too and that second full scan can be skipped.
+        if self._network_vehicle_length is None and math.isfinite(self._vehicle_length):
+            self._network_vehicle_length = self._vehicle_length
 
         n = len(self._datetimes)
 
@@ -1006,6 +1158,167 @@ class MainWindow(QMainWindow):
             f"{self._vehicle_length:.2f} m ({self._vehicle_length_source})",
             15000,
         )
+
+    # ── Deleting simulations ──────────────────────────────────────────────────
+
+    @Slot()
+    def _manage_simulations(self):
+        if (
+            self._db_path is None
+            or self._sim_loader is not None
+            or self._deleter is not None
+            or self._recorder is not None
+        ):
+            return
+        dlg = SimulationManagerDialog(self._simulations, self._sim_id, self)
+        accepted = dlg.exec() == QDialog.Accepted
+        sim_ids = dlg.selected_ids()
+        dlg.deleteLater()
+        if not accepted or not sim_ids:
+            return
+        confirmed, vacuum = self._confirm_delete(sim_ids)
+        if confirmed:
+            self._start_delete(sim_ids, vacuum)
+
+    def _confirm_delete(self, sim_ids: list[int]) -> tuple[bool, bool]:
+        """Ask before deleting. Returns (confirmed, compact the file afterwards)."""
+        names = {s["id"]: s["name"] for s in self._simulations}
+        shown = 10
+        lines = [f"• {names.get(i, '?')}  (ID {i})" for i in sim_ids[:shown]]
+        if len(sim_ids) > shown:
+            lines.append(f"… and {len(sim_ids) - shown} more")
+        if self._sim_id in sim_ids:
+            lines.append(
+                "\nThe simulation on screen is among them: "
+                "another one will be shown, if any is left."
+            )
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Delete simulations")
+        box.setText(
+            f"Delete {len(sim_ids)} simulation(s) and all their data from "
+            f"{self._db_path.name}?\nThis cannot be undone."
+        )
+        box.setInformativeText("\n".join(lines))
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        box.button(QMessageBox.Yes).setText("Delete")
+        box.setDefaultButton(QMessageBox.Cancel)
+        compact = QCheckBox(
+            "Compact the file afterwards (VACUUM: slow on large files, and needs "
+            "free disk space about the size of the file)"
+        )
+        box.setCheckBox(compact)
+        confirmed = box.exec() == QMessageBox.Yes
+        vacuum = compact.isChecked()
+        box.deleteLater()
+        return confirmed, vacuum
+
+    def _start_delete(self, sim_ids: list[int], vacuum: bool):
+        """Delete on a worker thread: on a big file it is a full-table scan."""
+        text = "Deleting and compacting the file…" if vacuum else "Deleting…"
+        self._delete_progress = QProgressDialog(text, "", 0, 0, self)
+        # One transaction, then VACUUM: neither can be stopped half way.
+        self._delete_progress.setCancelButton(None)
+        self._delete_progress.setWindowTitle("Delete simulations")
+        self._delete_progress.setWindowModality(Qt.WindowModal)
+        self._delete_progress.setMinimumDuration(0)
+        self._delete_progress.setAutoClose(False)
+        self._delete_progress.setAutoReset(False)
+        self._delete_progress.setValue(0)
+
+        deleter = SimulationDeleter(self._db_path, sim_ids, vacuum)
+        thread = QThread(self)
+        deleter.moveToThread(thread)
+        thread.started.connect(deleter.run)
+        # A bound method, not a lambda, for the same reason as in
+        # _start_simulation_load: it must run on the GUI thread.
+        deleter.done.connect(self._on_sims_deleted)
+        self._deleter = deleter
+        self._delete_thread = thread
+        thread.start()
+
+    @Slot(bool, str)
+    def _on_sims_deleted(self, deleted: bool, error: str):
+        if self._delete_progress is not None:
+            self._delete_progress.reset()
+            self._delete_progress.deleteLater()
+            self._delete_progress = None
+        thread, self._delete_thread = self._delete_thread, None
+        deleter, self._deleter = self._deleter, None
+        if thread is not None:
+            thread.quit()
+            thread.wait(5000)
+            thread.deleteLater()
+        if deleter is not None:
+            deleter.deleteLater()
+
+        if not deleted:
+            QMessageBox.critical(
+                self, "Delete failed", f"Nothing was deleted:\n{error}"
+            )
+            return
+        if error:
+            QMessageBox.warning(
+                self,
+                "Compaction failed",
+                f"The simulations were deleted, but compacting the file failed:"
+                f"\n{error}",
+            )
+
+        try:
+            conn = sqlite3.connect(f"file:{self._db_path}?mode=ro", uri=True)
+            try:
+                sims = get_simulations(conn)
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            QMessageBox.critical(self, "Error", f"Cannot re-read database:\n{exc}")
+            return
+        self._simulations = sims
+
+        if not sims:
+            self._clear_view()
+            self.statusBar().showMessage("Deleted every simulation in the file", 8000)
+            return
+        if any(s["id"] == self._sim_id for s in sims):
+            self._populate_sim_combo(self._sim_id)
+            self._sim_combo.setEnabled(len(sims) > 1)
+            self.statusBar().showMessage("Simulations deleted", 8000)
+            return
+        # The one on screen is gone: show the first one left.
+        self._populate_sim_combo(sims[0]["id"])
+        self._sim_combo.setEnabled(len(sims) > 1)
+        self._switch_simulation(sims[0]["id"])
+
+    def _clear_view(self):
+        """Back to the empty state, once the file has no simulation left."""
+        if self._is_playing:
+            self._toggle_play()
+        self._sim_id = None
+        self._network_id = None
+        self._network_vehicle_length = None
+        self._edges = []
+        self._datetimes = []
+        self._values = {}
+        self._jam = None
+        self._global_data = []
+        self._current_idx = 0
+        self._in_idx = None
+        self._out_idx = None
+        self._highlighted_edge = None
+        self._map.highlighted_edge_id = None
+        self._map.highlighted_node = None
+        self._map.set_edges([])
+        self._slider.blockSignals(True)
+        self._slider.setMaximum(0)
+        self._slider.setValue(0)
+        self._slider.blockSignals(False)
+        self._update_range_ui()
+        self._chart.set_global_data([])
+        self._info_label.setText("No edge selected.")
+        self._populate_sim_combo(None)
+        self._set_data_loaded(False)
 
     # ── Visualization update ──────────────────────────────────────────────────
 
@@ -1479,6 +1792,7 @@ class MainWindow(QMainWindow):
         # Only switchable with a file open, more than one run in it, and no
         # load already running.
         self._sim_combo.setEnabled(loaded and len(self._simulations) > 1)
+        self._act_manage.setEnabled(loaded)
         self._play_btn.setEnabled(loaded)
         self._slider.setEnabled(loaded)
         self._obs_combo.setEnabled(loaded)
@@ -1509,6 +1823,11 @@ class MainWindow(QMainWindow):
         if self._sim_thread is not None:
             self._sim_thread.quit()
             self._sim_thread.wait(5000)
+        # A deletion is let finish: it cannot be interrupted, and a QThread
+        # destroyed while still running takes the process down with it.
+        if self._delete_thread is not None:
+            self._delete_thread.quit()
+            self._delete_thread.wait()
         # Stop playback and tile loader threads cleanly
         self._timer.stop()
         self._map._pool.waitForDone(2000)

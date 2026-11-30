@@ -86,7 +86,9 @@ def implied_agents(density_vpk: np.ndarray, edges: list[dict[str, Any]]) -> np.n
 
 
 def estimate_mean_vehicle_length(
-    conn: sqlite3.Connection, edges: list[dict[str, Any]]
+    conn: sqlite3.Connection,
+    edges: list[dict[str, Any]],
+    network_id: int | None = None,
 ) -> tuple[float, int]:
     """
     Recover the mean vehicle length the simulation ran with, from the data.
@@ -102,10 +104,11 @@ def estimate_mean_vehicle_length(
     tightest of those bounds is the estimate — edges that actually filled up
     drive it, and the more of them there are the closer it is pinned.
 
-    The peak is taken over *every* simulation in the file, not just the one
-    being displayed: the length is a property of the network, one quiet run
+    The peak is taken over *every* simulation on the same network, not just the
+    one being displayed: the length is a property of the network, one quiet run
     would leave it barely constrained, and a bound from any run is valid for
-    all of them.
+    all of them. In a schema-v2 file (one that stores several networks) runs on
+    other networks are left out; in a v1 file every run shares the one network.
 
     Returns (length_m, n_witnesses), where the witnesses are the edges whose
     bound lands within 1% of the estimate; one lone witness means a single busy
@@ -114,8 +117,16 @@ def estimate_mean_vehicle_length(
     """
     id_to_idx = {e["id"]: i for i, e in enumerate(edges)}
     peak = np.zeros(len(edges), dtype=np.float64)
+    where, params = "", ()
+    if _is_multi_network(conn):
+        where = (
+            "WHERE simulation_id IN "
+            "(SELECT id FROM simulation_info WHERE network_id IS ?) "
+        )
+        params = (network_id,)
     for street_id, max_density in conn.execute(
-        "SELECT street_id, MAX(density_vpk) FROM road_data GROUP BY street_id"
+        f"SELECT street_id, MAX(density_vpk) FROM road_data {where}GROUP BY street_id",
+        params,
     ):
         i = id_to_idx.get(street_id)
         if i is not None and max_density is not None:
@@ -331,14 +342,38 @@ def parse_linestring(wkt: str) -> list[tuple[float, float]]:
 
 
 def get_simulations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    cur = conn.execute("SELECT id, name FROM simulation_info ORDER BY id")
-    return [{"id": row[0], "name": row[1] or f"Simulation {row[0]}"} for row in cur]
+    """
+    Every simulation in the file. network_id and dsf_version exist only from
+    schema v2 (DSF 8.1.0) on, and are None for older files.
+    """
+    cols = _columns(conn, "simulation_info")
+    optional = ("init_time", "end_time", "network_id", "dsf_version")
+    select = ", ".join(c if c in cols else f"NULL AS {c}" for c in optional)
+    cur = conn.execute(f"SELECT id, name, {select} FROM simulation_info ORDER BY id")
+    return [
+        {
+            "id": row[0],
+            "name": row[1] or f"Simulation {row[0]}",
+            **dict(zip(optional, row[2:])),
+        }
+        for row in cur
+    ]
 
 
-def load_edges(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def load_edges(
+    conn: sqlite3.Connection, network_id: int | None = None
+) -> list[dict[str, Any]]:
+    """
+    The streets of one network. A schema-v2 file stores any number of networks,
+    told apart by network_id; a v1 file stores one, and *network_id* is ignored.
+    """
+    where, params = "", ()
+    if _is_multi_network(conn):
+        where, params = " WHERE network_id IS ?", (network_id,)
     cur = conn.execute(
         "SELECT id, source, target, length, maxspeed, name, nlanes, geometry, coilcode "
-        "FROM edges"
+        f"FROM edges{where}",
+        params,
     )
     cols = [d[0] for d in cur.description]
     edges = []
@@ -390,9 +425,9 @@ def load_road_data(
         Called every PROGRESS_ROW_INTERVAL rows. Return False to abort, which
         raises LoadCancelled.
     vehicle_length
-        Skips estimate_mean_vehicle_length, which scans *every* simulation in
-        the file and so gives the same answer for all of them: a caller
-        switching simulations within one file can pass the value it already has
+        Skips estimate_mean_vehicle_length, which scans *every* simulation on
+        the network and so gives the same answer for all of them: a caller
+        switching simulations on one network can pass the value it already has
         and save that second scan.
 
     Returns
@@ -417,10 +452,18 @@ def load_road_data(
     id_to_idx = {eid: i for i, eid in enumerate(edge_ids)}
     n_edges = len(edge_ids)
     tt_expr = _travel_time_expr(conn)
+    init_time, network_id = _simulation_origin(conn, sim_id)
 
+    # In a multi-network file an edge id is unique only within its network.
+    net_join, params = "", (sim_id,)
+    if _is_multi_network(conn):
+        net_join, params = " AND e.network_id IS ?", (network_id, sim_id)
+
+    # time_step, not datetime: schema v2 no longer stores the datetime (it is
+    # init_time + time_step), and in v1 the two always agreed.
     cur = conn.execute(
         f"""
-        SELECT r.datetime,
+        SELECT r.time_step,
                r.street_id,
                r.density_vpk,
                r.avg_speed_kph,
@@ -428,11 +471,11 @@ def load_road_data(
                r.n_observations,
                r.queue_length
         FROM road_data r
-        LEFT JOIN edges e ON e.id = r.street_id
+        LEFT JOIN edges e ON e.id = r.street_id{net_join}
         WHERE r.simulation_id = ?
-        ORDER BY r.datetime, r.street_id
+        ORDER BY r.time_step, r.street_id
         """,
-        (sim_id,),
+        params,
     )
 
     datetimes: list[datetime.datetime] = []
@@ -449,8 +492,8 @@ def load_road_data(
     nm = np.zeros(n_edges, dtype=np.float32)
     qm = np.zeros(n_edges, dtype=np.float32)
 
-    def _flush(ts_str: str):
-        datetimes.append(_parse_dt(ts_str))
+    def _flush(time_step: int):
+        datetimes.append(init_time + datetime.timedelta(seconds=time_step))
         # .copy() so the next frame's in-place writes don't corrupt this one
         density_frames.append(dm.copy())
         speed_frames.append(sm.copy())
@@ -524,10 +567,10 @@ def load_road_data(
             "domains": domains,
             "jam_density": jam_density_vpk(edges, vehicle_length),
             "vehicle_length_m": vehicle_length,
-            "vehicle_length_source": "carried over from this database",
+            "vehicle_length_source": "carried over from this network",
         }
 
-    vehicle_length, witnesses = estimate_mean_vehicle_length(conn, edges)
+    vehicle_length, witnesses = estimate_mean_vehicle_length(conn, edges, network_id)
     lo, hi = PLAUSIBLE_VEHICLE_LENGTH_M
     if not (np.isfinite(vehicle_length) and lo <= vehicle_length <= hi):
         source = (
@@ -556,6 +599,7 @@ def load_global_data(
     Load aggregated per-timestep statistics (for the chart).
     Tries avg_stats / avgstats first, falls back to GROUP BY on road_data.
     """
+    init_time, _network_id = _simulation_origin(conn, sim_id)
     tables = {
         row[0]
         for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -579,14 +623,16 @@ def load_global_data(
         if metric_cols:
             col_sql = ", ".join(metric_cols)
             cur = conn.execute(
-                f"SELECT datetime, {col_sql} "
+                f"SELECT time_step, {col_sql} "
                 f"FROM {agg_table} "
-                f"WHERE simulation_id = ? ORDER BY datetime",
+                f"WHERE simulation_id = ? ORDER BY time_step",
                 (sim_id,),
             )
             rows = []
             for r in cur:
-                entry: dict[str, Any] = {"datetime": _parse_dt(r[0])}
+                entry: dict[str, Any] = {
+                    "datetime": init_time + datetime.timedelta(seconds=r[0])
+                }
                 for i, col in enumerate(metric_cols):
                     entry[col] = float(r[i + 1] or 0)
                 rows.append(entry)
@@ -596,14 +642,14 @@ def load_global_data(
     count_expr = "SUM(counts)" if "counts" in road_cols else "COUNT(*)"
     cur = conn.execute(
         f"""
-        SELECT datetime,
+        SELECT time_step,
                AVG(density_vpk)  AS mean_density_vpk,
                AVG(avg_speed_kph) AS mean_speed_kph,
                {count_expr}       AS total_count
         FROM road_data
         WHERE simulation_id = ?
-        GROUP BY datetime
-        ORDER BY datetime
+        GROUP BY time_step
+        ORDER BY time_step
         """,
         (sim_id,),
     )
@@ -611,7 +657,7 @@ def load_global_data(
     for r in cur:
         rows.append(
             {
-                "datetime": _parse_dt(r[0]),
+                "datetime": init_time + datetime.timedelta(seconds=r[0]),
                 "mean_density_vpk": float(r[1] or 0),
                 "mean_speed_kph": float(r[2] or 0),
                 "total_count": float(r[3] or 0),
@@ -620,7 +666,93 @@ def load_global_data(
     return rows
 
 
+# ── Deletion ──────────────────────────────────────────────────────────────────
+
+
+def delete_simulations(conn: sqlite3.Connection, sim_ids: list[int]) -> None:
+    """
+    Remove simulations *sim_ids* and every row that belongs to them, atomically.
+
+    Every table with a simulation_id column is cleared, found from the schema
+    rather than listed here, so tables a later DSF adds are covered too. In a
+    schema-v2 file a network the deleted simulations ran on is dropped as well
+    once no simulation is left on it; DSF writes it again if a later run needs it.
+
+    The file does not shrink by itself: freed pages are reused by later writes
+    until a VACUUM.
+    """
+    if not sim_ids:
+        return
+    marks = ", ".join("?" * len(sim_ids))
+    tables = [
+        name
+        for (name,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+        if name != "simulation_info" and "simulation_id" in _columns(conn, name)
+    ]
+    multi_network = _is_multi_network(conn)
+    with conn:  # one transaction: all of it, or none of it on any error
+        networks: list[int] = []
+        if multi_network:
+            networks = [
+                net
+                for (net,) in conn.execute(
+                    f"SELECT DISTINCT network_id FROM simulation_info "
+                    f"WHERE id IN ({marks}) AND network_id IS NOT NULL",
+                    sim_ids,
+                )
+            ]
+        for table in tables:
+            conn.execute(
+                f'DELETE FROM "{table}" WHERE simulation_id IN ({marks})', sim_ids
+            )
+        conn.execute(f"DELETE FROM simulation_info WHERE id IN ({marks})", sim_ids)
+        for net in networks:
+            if conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM simulation_info WHERE network_id = ?)",
+                (net,),
+            ).fetchone()[0]:
+                continue
+            for table in ("edges", "nodes"):
+                if "network_id" in _columns(conn, table):
+                    conn.execute(f"DELETE FROM {table} WHERE network_id = ?", (net,))
+
+
 # ── Internal ──────────────────────────────────────────────────────────────────
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """Column names of *table*; empty if it does not exist."""
+    return {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+
+
+def _is_multi_network(conn: sqlite3.Connection) -> bool:
+    """
+    True for schema v2 (DSF >= 8.1.0) and later, where edges and nodes are keyed
+    by (network_id, id) and one file can hold several networks.
+    """
+    return "network_id" in _columns(conn, "edges")
+
+
+def _simulation_origin(
+    conn: sqlite3.Connection, sim_id: int
+) -> tuple[datetime.datetime, int | None]:
+    """
+    (init_time, network_id) of simulation *sim_id*.
+
+    Every timestep's datetime is init_time + time_step seconds - exactly what
+    DSF's own *_view views compute. network_id is None before schema v2.
+    """
+    has_net = "network_id" in _columns(conn, "simulation_info")
+    row = conn.execute(
+        f"SELECT init_time, {'network_id' if has_net else 'NULL'} "
+        "FROM simulation_info WHERE id = ?",
+        (sim_id,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        raise ValueError(f"Simulation {sim_id} has no init_time in simulation_info.")
+    return _parse_dt(row[0]), row[1]
 
 
 def _parse_dt(value: Any) -> datetime.datetime:
