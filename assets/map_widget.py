@@ -59,7 +59,15 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QImage,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
 from PySide6.QtWidgets import QWidget
 
 from .database import ramp_color, road_classes
@@ -286,6 +294,14 @@ class MapWidget(QWidget):
         self._placeholder_cache: dict[tuple, QPixmap] = {}
         self._pending: set[tuple] = set()
         self.basemap: str = next(iter(BASEMAPS))
+        # An off-screen copy made by snapshot(): the image size, and image pixels
+        # per map pixel (drawn like a screen with that scaling). None otherwise.
+        self._snapshot_size: tuple[int, int] | None = None
+        self._snapshot_scale: float | None = None
+        self._snapshot_retina = False  # a snapshot using @2x tiles
+        # Tiles come from this many zoom levels above self.zoom (a snapshot
+        # drawn at scale s takes them about log2(s) levels up, to stay sharp).
+        self._tile_dz = 0
 
         # ── Tile thread pool ───────────────────────────────────────────────
         self._sig = _TileSig()
@@ -404,6 +420,69 @@ class MapWidget(QWidget):
         """Fetch any visible tile that is not cached yet (used before recording)."""
         self._request_tiles()
 
+    def missing_tile_count(self) -> int:
+        """Visible tiles neither cached nor in flight: their download failed."""
+        tx0, ty0, tx1, ty1 = self._visible_tile_range()
+        z = self.zoom + self._tile_dz
+        return sum(
+            (layer, z, tx, ty) not in self._raw
+            and (layer, z, tx, ty) not in self._pending
+            for layer in self._layers()
+            if layer is not None
+            for tx in range(tx0, tx1 + 1)
+            for ty in range(ty0, ty1 + 1)
+        )
+
+    def snapshot(self, width: int, height: int) -> MapWidget:
+        """
+        An off-screen copy of this map for a width × height image: the whole
+        view, scaled to fill the image (lines, highlight and credit in
+        proportion, tiles from a higher zoom so they stay sharp), plus more
+        map on the sides where the image's shape differs from the view's.
+        It shares this map's tile cache and fetches what it lacks on
+        request_visible_tiles(); render_snapshot() draws the image.
+        """
+        s = min(width / max(1, self.width()), height / max(1, self.height()))
+        shot = MapWidget()
+        shot._snapshot_size = (width, height)
+        shot._snapshot_scale = s
+        dz = round(math.log2(s))
+        # @2x tiles (CARTO) double the detail at the same zoom, so their names
+        # keep their size on the map; a zoom level up has names half as big.
+        # Use them for the first doubling, higher zooms beyond.
+        retina = dz >= 1 and "{r}" in BASEMAPS[self.basemap]["base"]
+        shot._snapshot_retina = retina
+        shot._tile_dz = min(max(dz - retina, -self.zoom), 19 - self.zoom)
+        shot._raw = self._raw
+        shot.basemap = self.basemap
+        shot.setMinimumSize(0, 0)
+        # In map pixels; the 1e-6 keeps an exact fit from rounding up a pixel.
+        shot.resize(math.ceil(width / s - 1e-6), math.ceil(height / s - 1e-6))
+        if self.edges:
+            shot.set_edges(self.edges)
+            shot.set_edge_values(self._ramp_t, self._occupancy)
+        shot.set_show_all_roads(self._show_all_roads)
+        shot.zoom, shot._cx, shot._cy = self.zoom, self._cx, self._cy
+        shot.highlighted_edge_id = self.highlighted_edge_id
+        shot.highlighted_node = self.highlighted_node
+        return shot
+
+    def render_snapshot(self) -> QImage:
+        """The image of a snapshot() copy, at the size it was made for."""
+        w, h = self._snapshot_size
+        img = QImage(w, h, QImage.Format_ARGB32)
+        img.setDevicePixelRatio(self._snapshot_scale)
+        self.render(img)
+        img.setDevicePixelRatio(1.0)
+        return img
+
+    def release(self) -> None:
+        """Drop queued tile downloads and the road layer (a snapshot done with)."""
+        self._pool.clear()
+        self._pending.clear()
+        self._layer = None
+        self._layer_key = None
+
     def fit_bounds(
         self,
         lat_min: float,
@@ -463,17 +542,26 @@ class MapWidget(QWidget):
     def _visible_tile_range(self) -> tuple[int, int, int, int]:
         w, h = self.width(), self.height()
         left, top = self._cx - w * 0.5, self._cy - h * 0.5
-        mt = (1 << self.zoom) - 1
-        tx0 = max(0, int(left / 256))
-        ty0 = max(0, int(top / 256))
-        tx1 = min(mt, int((left + w) / 256))
-        ty1 = min(mt, int((top + h) / 256))
+        mt = (1 << (self.zoom + self._tile_dz)) - 1
+        ts = 256 / 2.0**self._tile_dz  # tile size in map pixels
+        tx0 = max(0, int(left / ts))
+        ty0 = max(0, int(top / ts))
+        tx1 = min(mt, int((left + w) / ts))
+        ty1 = min(mt, int((top + h) / ts))
         return tx0, ty0, tx1, ty1
+
+    def _dpr(self) -> float:
+        """Device pixel ratio drawn for: the screen's, or a snapshot's scale."""
+        return self._snapshot_scale or self.devicePixelRatioF()
 
     def _layers(self) -> tuple[str, str | None]:
         """URL templates of the current style's base and labels layers."""
         bm = BASEMAPS[self.basemap]
-        r = "@2x" if self.devicePixelRatioF() > 1 else ""
+        if self._snapshot_scale is None:
+            retina = self._dpr() > 1
+        else:
+            retina = self._snapshot_retina  # chosen by snapshot()
+        r = "@2x" if retina else ""
         labels = bm["labels"]
         return (
             bm["base"].replace("{r}", r),
@@ -482,7 +570,7 @@ class MapWidget(QWidget):
 
     def _request_tiles(self):
         tx0, ty0, tx1, ty1 = self._visible_tile_range()
-        z = self.zoom
+        z = self.zoom + self._tile_dz
         for layer in self._layers():
             if layer is None:
                 continue
@@ -515,13 +603,14 @@ class MapWidget(QWidget):
 
     def _placeholder_tile(self, layer: str, tx: int, ty: int) -> QPixmap | None:
         """Return a scaled parent tile while the real one loads (cached)."""
-        cache_key = (layer, self.zoom, tx, ty)
+        z = self.zoom + self._tile_dz
+        cache_key = (layer, z, tx, ty)
         cached = self._placeholder_cache.get(cache_key)
         if cached is not None:
             return cached
 
         for dz in range(1, 5):
-            pz = self.zoom - dz
+            pz = z - dz
             if pz < 0:
                 break
             ptx, pty = tx >> dz, ty >> dz
@@ -571,13 +660,27 @@ class MapWidget(QWidget):
         left = self._cx - self.width() * 0.5
         top = self._cy - self.height() * 0.5
         tx0, ty0, tx1, ty1 = self._visible_tile_range()
+        z = self.zoom + self._tile_dz
+        ts = 256 / 2.0**self._tile_dz  # tile size in map pixels
+        if self._tile_dz:
+            p.save()
+            # Smooth scaling; no antialiasing, which would leave seams.
+            p.setRenderHint(QPainter.Antialiasing, False)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
         for tx in range(tx0, tx1 + 1):
             for ty in range(ty0, ty1 + 1):
-                pm = self._raw.get((layer, self.zoom, tx, ty))
+                pm = self._raw.get((layer, z, tx, ty))
                 if pm is None and placeholders:
                     pm = self._placeholder_tile(layer, tx, ty)
-                if pm:
+                if not pm:
+                    continue
+                if self._tile_dz:
+                    target = QRectF(tx * ts - left, ty * ts - top, ts, ts)
+                    p.drawPixmap(target, pm, QRectF(pm.rect()))
+                else:
                     p.drawPixmap(int(tx * 256 - left), int(ty * 256 - top), pm)
+        if self._tile_dz:
+            p.restore()
 
     def _draw_credit(self, p: QPainter, text: str, dark: bool):
         """The tile provider's required attribution, bottom-right."""
@@ -605,7 +708,7 @@ class MapWidget(QWidget):
         if w <= 0 or h <= 0:
             return
         left, top = self._cx - w * 0.5, self._cy - h * 0.5
-        dpr = self.devicePixelRatioF()
+        dpr = self._dpr()
         key = self._layer_key
         covered = (
             key is not None

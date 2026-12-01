@@ -25,10 +25,20 @@ import sqlite3
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import (
+    QEventLoop,
+    QPointF,
+    QRectF,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QAction, QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -44,6 +54,7 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QPushButton,
     QSlider,
+    QSpinBox,
     QSplitter,
     QStyle,
     QStyleOptionSlider,
@@ -435,6 +446,42 @@ class SimulationDialog(QDialog):
         return self._combo.currentData()
 
 
+class ScreenshotSizeDialog(QDialog):
+    """Width × height, in pixels, of a map screenshot."""
+
+    def __init__(self, width: int, height: int, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Screenshot Size")
+
+        layout = QVBoxLayout(self)
+        row = QHBoxLayout()
+        self._w = QSpinBox()
+        self._h = QSpinBox()
+        for spin, value in ((self._w, width), (self._h, height)):
+            spin.setRange(100, 8000)
+            spin.setSuffix(" px")
+            spin.setValue(value)
+        row.addWidget(QLabel("Width:"))
+        row.addWidget(self._w)
+        row.addWidget(QLabel("  Height:"))
+        row.addWidget(self._h)
+        layout.addLayout(row)
+        note = QLabel(
+            "The whole view on screen, scaled to fit; a different shape\n"
+            "adds map on the sides. Larger sizes use more detailed tiles."
+        )
+        note.setStyleSheet("color: gray;")
+        layout.addWidget(note)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+
+    def chosen_size(self) -> tuple[int, int]:
+        return self._w.value(), self._h.value()
+
+
 class SimulationManagerDialog(QDialog):
     """
     Every simulation in the open file, one per row; accepted with the rows the
@@ -559,6 +606,12 @@ class MainWindow(QMainWindow):
         self._record_saved_state: tuple[bool, int] | None = None
         self._overlays: OverlayCompositor | None = None
 
+        # ── Screenshot ─────────────────────────────────────────────────────
+        self._shot_size: tuple[int, int] | None = None  # last size, this session
+        # The last snapshot map is kept until the next one: destroying it
+        # would block until its in-flight tile downloads finish.
+        self._shot_map: MapWidget | None = None
+
         # Playback timer
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._playback_tick)
@@ -649,7 +702,7 @@ class MainWindow(QMainWindow):
 
         # Screenshot
         act_shot = QAction("📷  Screenshot", self)
-        act_shot.setToolTip("Save a PNG screenshot of the map")
+        act_shot.setToolTip("Save a PNG screenshot of the map, at a chosen size")
         act_shot.triggered.connect(self._take_screenshot)
         tb.addAction(act_shot)
 
@@ -1502,6 +1555,11 @@ class MainWindow(QMainWindow):
             self._apply_timestep(self._current_idx)
 
     def _take_screenshot(self):
+        w, h = self._shot_size or (self._map.width(), self._map.height())
+        dlg = ScreenshotSizeDialog(w, h, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        w, h = self._shot_size = dlg.chosen_size()
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Save Screenshot",
@@ -1510,11 +1568,62 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        pixmap = self._map.grab()
-        if pixmap.save(path):
-            self.statusBar().showMessage(f"Screenshot saved to {path}", 4000)
+
+        shot = self._shot_map = self._map.snapshot(w, h)
+        try:
+            shot.request_visible_tiles()
+            if not self._wait_for_tiles(shot):
+                return
+            missing = shot.missing_tile_count()
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                saved = shot.render_snapshot().save(path)
+            finally:
+                QApplication.restoreOverrideCursor()
+        finally:
+            shot.release()
+        if saved:
+            note = f" ({missing} map tiles could not be downloaded)" if missing else ""
+            self.statusBar().showMessage(
+                f"Screenshot {w}×{h} saved to {path}{note}", 6000
+            )
         else:
             QMessageBox.warning(self, "Error", f"Could not save screenshot to:\n{path}")
+
+    def _wait_for_tiles(self, shot: MapWidget) -> bool:
+        """Wait, with a progress dialog, for *shot*'s tiles; False if cancelled."""
+        total = shot.pending_tile_count()
+        if total == 0:
+            return True
+        progress = QProgressDialog("Downloading map tiles…", "Cancel", 0, total, self)
+        progress.setWindowTitle("Screenshot")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(500)
+        loop = QEventLoop()
+        timer = QTimer()
+        cancelled = False
+
+        def tick():
+            nonlocal cancelled
+            # Checked before setValue: reaching the maximum resets the flag.
+            if progress.wasCanceled():
+                cancelled = True
+                loop.quit()
+                return
+            pending = shot.pending_tile_count()
+            progress.setValue(total - pending)
+            if pending == 0:
+                loop.quit()
+
+        timer.timeout.connect(tick)
+        progress.canceled.connect(tick)
+        timer.start(100)
+        loop.exec()
+        timer.stop()
+        done = not cancelled  # read first: closing the dialog emits canceled
+        progress.close()
+        progress.deleteLater()
+        return done
 
     # ── Video recording ───────────────────────────────────────────────────────
 
